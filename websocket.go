@@ -19,9 +19,13 @@ func headerContains(header http.Header, name string, value string) bool {
 	return false
 }
 
-func isWebSocketHandshake(header http.Header) bool {
-	return headerContains(header, "Connection", "Upgrade") &&
-		headerContains(header, "Upgrade", "websocket")
+func hasUpgradeHeaders(header http.Header) bool {
+	return headerContains(header, "Connection", "Upgrade") && header.Get("Upgrade") != ""
+}
+
+func isUpgradeResponse(req *http.Request, resp *http.Response) bool {
+	return req.ProtoMajor == 1 && req.ProtoMinor == 1 && hasUpgradeHeaders(req.Header) &&
+		resp.StatusCode == http.StatusSwitchingProtocols && hasUpgradeHeaders(resp.Header)
 }
 
 func (proxy *ProxyHttpServer) hijackConnection(ctx *ProxyCtx, w http.ResponseWriter) (net.Conn, error) {
@@ -65,7 +69,7 @@ func (c *bufferedClientConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
 }
 
-func (proxy *ProxyHttpServer) proxyWebsocket(ctx *ProxyCtx, remoteConn io.ReadWriter, proxyClient io.ReadWriter) {
+func (proxy *ProxyHttpServer) relayUpgrade(ctx *ProxyCtx, remoteConn io.ReadWriter, proxyClient io.ReadWriter) {
 	// 2 is the number of goroutines, this code is implemented according to
 	// https://stackoverflow.com/questions/52031332/wait-for-one-goroutine-to-finish
 	waitChan := make(chan struct{}, 2)

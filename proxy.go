@@ -134,11 +134,8 @@ func RemoveProxyHeaders(ctx *ProxyCtx, r *http.Request) {
 	//   options that are desired for that particular connection and MUST NOT
 	//   be communicated by proxies over further connections.
 
-	// We need to keep "Connection: upgrade" header, since it's part of
-	// the WebSocket handshake, and it won't work without it.
-	// For all the other cases (close, keep-alive), we already handle them, by
-	// setting the r.Close variable in the previous lines.
-	if !isWebSocketHandshake(r.Header) {
+	// Keep the headers needed to negotiate an HTTP/1.1 switch.
+	if r.ProtoMajor != 1 || r.ProtoMinor != 1 || !hasUpgradeHeaders(r.Header) {
 		r.Header.Del("Connection")
 	}
 }

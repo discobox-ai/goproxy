@@ -82,18 +82,21 @@ func (proxy *ProxyHttpServer) handleHttp(w http.ResponseWriter, r *http.Request)
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	if isWebSocketHandshake(resp.Header) {
-		ctx.Logf("Response looks like websocket upgrade.")
+	if isUpgradeResponse(r, resp) {
+		if resp.Body != origBody {
+			defer resp.Body.Close()
+		}
+		ctx.Logf("Relaying upgraded connection.")
 
 		// We have already written the "101 Switching Protocols" response,
-		// now we hijack the connection to send WebSocket data
+		// now we hijack the connection to relay upgraded traffic
 		if clientConn, err := proxy.hijackConnection(ctx, w); err == nil {
-			wsConn, ok := resp.Body.(io.ReadWriter)
+			upstream, ok := resp.Body.(io.ReadWriter)
 			if !ok {
-				ctx.Warnf("Unable to use Websocket connection")
+				ctx.Warnf("Unable to relay upgraded connection")
 				return
 			}
-			proxy.proxyWebsocket(ctx, wsConn, clientConn)
+			proxy.relayUpgrade(ctx, upstream, clientConn)
 		}
 		return
 	}
