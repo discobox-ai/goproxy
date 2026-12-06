@@ -540,21 +540,21 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 					resp.ProtoMajor = 1
 					resp.ProtoMinor = 1
 
-					if isWebSocketHandshake(resp.Header) {
-						ctx.Logf("Response looks like websocket upgrade.")
+					if isUpgradeResponse(req, resp) {
+						ctx.Logf("Relaying upgraded connection.")
 
 						// According to resp.Body documentation:
 						// As of Go 1.12, the Body will also implement io.Writer
 						// on a successful "101 Switching Protocols" response,
-						// as used by WebSockets and HTTP/2's "h2c" mode.
-						wsConn, ok := resp.Body.(io.ReadWriter)
+						// including application protocol upgrades.
+						upstream, ok := resp.Body.(io.ReadWriter)
 						if !ok {
-							ctx.Warnf("Unable to use Websocket connection")
+							ctx.Warnf("Unable to relay upgraded connection")
 							return false
 						}
 						// Set Body to nil so resp.Write only writes the headers
 						// and returns immediately without blocking on the body
-						// (or else we wouldn't be able to proxy WebSocket data).
+						// before relaying the upgraded traffic.
 						resp.Body = nil
 						// Buffer the head so it ships as one TLS record, not one tiny record per header (trips strict clients).
 						bw := bufio.NewWriter(client)
@@ -581,7 +581,7 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 								}{io.MultiReader(bytes.NewReader(bytes.Clone(pending)), client), client}
 							}
 						}
-						proxy.proxyWebsocket(ctx, wsConn, clientSide)
+						proxy.relayUpgrade(ctx, upstream, clientSide)
 						return false
 					}
 
