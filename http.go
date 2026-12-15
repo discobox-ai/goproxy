@@ -15,6 +15,10 @@ func (proxy *ProxyHttpServer) handleHttp(w http.ResponseWriter, r *http.Request)
 		proxy.NonproxyHandler.ServeHTTP(w, r)
 		return
 	}
+	// served is the request the server handed in: a request filter may return
+	// one on another context, and only served says whether an http.Server is
+	// serving this response (see abortIncompleteResponse).
+	served := r
 	r, resp := proxy.filterRequest(r, ctx)
 
 	if resp == nil {
@@ -52,6 +56,17 @@ func (proxy *ProxyHttpServer) handleHttp(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	ctx.Logf("Copying response to client %v [%d]", resp.Status, resp.StatusCode)
+
+	// A 101 without a valid Upgrade/Connection handshake cannot be framed as a
+	// tunnel. Forwarding it would leave the client waiting on a stream the proxy
+	// will never relay, so report it as a bad gateway instead.
+	if resp.StatusCode == http.StatusSwitchingProtocols && !isProtocolSwitchResponse(resp) {
+		ctx.Warnf("Ignoring invalid 101 Switching Protocols response without a valid Upgrade handshake")
+		_ = resp.Body.Close()
+		http.Error(w, "invalid protocol switch response", http.StatusBadGateway)
+		return
+	}
+
 	// http.ResponseWriter will take care of filling the correct response length
 	// Setting it now, might impose wrong value, contradicting the actual new
 	// body the user returned.
@@ -78,34 +93,43 @@ func (proxy *ProxyHttpServer) handleHttp(w http.ResponseWriter, r *http.Request)
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	if isWebSocketHandshake(resp.Header) {
-		ctx.Logf("Response looks like websocket upgrade.")
+	if isProtocolSwitchResponse(resp) {
+		ctx.Logf("Response looks like protocol upgrade.")
 
 		// We have already written the "101 Switching Protocols" response,
-		// now we hijack the connection to send WebSocket data
-		if clientConn, err := proxy.hijackConnection(ctx, w); err == nil {
-			wsConn, ok := resp.Body.(io.ReadWriter)
+		// now we hijack the connection to relay upgraded stream data.
+		if clientConn, clientReader, err := proxy.hijackConnection(ctx, w); err == nil {
+			defer clientConn.Close()
+			upgConn, ok := resp.Body.(io.ReadWriter)
 			if !ok {
-				ctx.Warnf("Unable to use Websocket connection")
+				ctx.Warnf("Unable to use upgraded connection")
 				return
 			}
-			proxy.proxyWebsocket(ctx, wsConn, clientConn)
+			proxy.proxyUpgradedConn(ctx, upgConn, bufferedClientReader(clientReader, clientConn), clientConn)
 		}
 		return
 	}
 
 	var copyWriter io.Writer = w
-	// Content-Type header may also contain charset definition, so here we need to check the prefix.
-	// Transfer-Encoding can be a list of comma separated values, so we use Contains() for it.
-	if strings.HasPrefix(w.Header().Get("content-type"), "text/event-stream") ||
-		strings.Contains(w.Header().Get("transfer-encoding"), "chunked") {
-		// server-side events, flush the buffered data to the client.
+	if shouldFlushStreaming(resp) {
+		// Release the headers before reading the body: a streaming backend may
+		// send 200 OK and stay idle until its first event. Mirrors the initial
+		// flush timer in ReverseProxy.copyResponse; bodiless responses are
+		// skipped so they are not forced into chunked framing.
+		if responseBodyAllowed(r, resp) && resp.Body != http.NoBody {
+			_ = http.NewResponseController(w).Flush()
+		}
 		copyWriter = &flushWriter{w: w}
 	}
 
-	nr, err := io.Copy(copyWriter, resp.Body)
+	nr, readErr, writeErr := copyResponseBody(copyWriter, resp.Body)
 	if err := resp.Body.Close(); err != nil {
 		ctx.Warnf("Can't close response body %v", err)
+	}
+	if readErr != nil {
+		ctx.Warnf("Error reading response body after %v bytes: %v", nr, readErr)
+		abortIncompleteResponse(w, served)
+		return
 	}
 
 	// Forward upstream response trailers. Two cases:
@@ -134,5 +158,5 @@ func (proxy *ProxyHttpServer) handleHttp(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	ctx.Logf("Copied %v bytes to client error=%v", nr, err)
+	ctx.Logf("Copied %v bytes to client error=%v", nr, writeErr)
 }
